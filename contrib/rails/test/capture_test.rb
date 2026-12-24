@@ -179,7 +179,223 @@ class CaptureTest < Minitest::Test
     sql = File.read(@output)
 
     assert_includes sql, "CREATE TABLE staging (id INTEGER PRIMARY KEY) -- staging table\n/**/;\n"
-    assert_includes sql, "INSERT INTO staging SELECT id FROM parents;  -- copy\n/**/;\n"
+    # SQLite traces a statement without the comment after its semicolon.
+    assert_includes sql, "\nINSERT INTO staging SELECT id FROM parents;\n"
+  end
+
+  # The sqlite3 driver runs only the first statement of the string `execute`
+  # gets, while the notification carries all of it.
+  def test_records_the_statements_sqlite_ran_not_the_sql_activerecord_reported
+    File.write(File.join(@migrations, "20260101000001_manual_rebuild.rb"), <<~RUBY)
+      class ManualRebuild < ActiveRecord::Migration[7.1]
+        disable_ddl_transaction!
+
+        def up
+          execute "PRAGMA defer_foreign_keys = ON; PRAGMA foreign_keys = OFF;"
+          pragma = +"PRAGMA legacy_alter_table = OFF"
+          execute pragma
+          pragma << "; PRAGMA foreign_keys = OFF"
+          execute "BEGIN"
+          execute "CREATE TABLE new_parents (id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT NOT NULL)"
+          execute "INSERT INTO new_parents SELECT * FROM parents"
+          execute "DROP TABLE parents"
+          execute "ALTER TABLE new_parents RENAME TO parents"
+          execute "COMMIT"
+        end
+      end
+    RUBY
+
+    result = capture
+    sql = File.read(@output)
+
+    assert_equal ["children 2 -> 0"], result[:shrunk_tables]
+    refute_includes sql, "sqlite-doctor:incomplete"
+    assert_includes sql, "\nPRAGMA defer_foreign_keys = ON;\n"
+    assert_includes sql, "\nPRAGMA legacy_alter_table = OFF;\n"
+    refute_includes sql, "PRAGMA foreign_keys = OFF"
+    assert_equal 1, sql.scan("DROP TABLE parents;").size
+  end
+
+  def test_sql_sent_through_the_raw_connection_marks_the_capture_incomplete
+    migration('connection.raw_connection.execute("PRAGMA user_version = 7")')
+
+    sql = File.read(capture[:output])
+
+    assert_match(/^-- sqlite-doctor:incomplete SQL ran through the raw connection, outside ActiveRecord$/, sql)
+    assert_includes sql, "\n-- ran outside ActiveRecord: PRAGMA user_version = 7\n"
+  end
+
+  def test_each_statement_of_a_batch_is_recorded_once_per_run
+    migration(<<~RUBY)
+      connection.truncate_tables("tenants", "children")
+      connection.send(:execute_batch, ["INSERT INTO children (parent_id) VALUES (1)"] * 2)
+    RUBY
+
+    sql = File.read(capture[:output])
+
+    refute_includes sql, "sqlite-doctor:incomplete"
+    assert_match(/^DELETE FROM "tenants";$/, sql)
+    assert_match(/^DELETE FROM "children";$/, sql)
+    assert_equal 2, sql.scan(/^INSERT INTO children \(parent_id\) VALUES \(1\);?$/).size
+  end
+
+  def test_triggers_and_foreign_key_actions_are_not_recorded_as_statements
+    migration(<<~RUBY)
+      execute <<~SQL
+        CREATE TRIGGER parents_deleted AFTER DELETE ON parents BEGIN
+          UPDATE tenants
+            SET id = id;
+        END
+      SQL
+      execute "DELETE FROM parents WHERE id = 1"
+      execute "-- TRIGGER notes\nSELECT 1"
+    RUBY
+
+    sql = File.read(capture[:output])
+
+    refute_includes sql, "sqlite-doctor:incomplete"
+    refute_includes sql, "-- UPDATE"
+    refute_match(/^-- TRIGGER parents_deleted/, sql)
+    assert_equal 1, sql.scan("DELETE FROM parents WHERE id = 1;").size
+    assert_includes sql, "-- TRIGGER notes\nSELECT 1\n/**/;"
+  end
+
+  def test_a_trigger_name_with_a_line_break_marks_the_capture_incomplete
+    migration(<<~'RUBY')
+      execute %(CREATE TRIGGER "audit\nDROP TABLE children" AFTER DELETE ON parents BEGIN SELECT 1; END)
+      execute "DELETE FROM parents WHERE id = 1"
+    RUBY
+
+    sql = File.read(capture[:output])
+
+    assert_match(/^-- sqlite-doctor:incomplete SQLite ran a statement that is not in the SQL ActiveRecord reported$/, sql)
+  end
+
+  def test_a_statement_that_leaves_no_trace_marks_the_capture_incomplete
+    migration('execute "EXPLAIN PRAGMA foreign_keys = OFF"')
+
+    sql = File.read(capture[:output])
+
+    assert_match(/^-- sqlite-doctor:incomplete a statement ActiveRecord ran left no trace/, sql)
+  end
+
+  def test_replacing_the_trace_marks_the_capture_incomplete
+    migration(<<~RUBY)
+      connection.instance_variable_get(:@raw_connection).trace { nil }
+      add_foreign_key :parents, :tenants, column: :tenant_id
+    RUBY
+
+    sql = File.read(capture[:output])
+
+    assert_match(/^-- sqlite-doctor:incomplete the migration replaced the driver's trace$/, sql)
+  end
+
+  def test_sql_the_trace_cannot_account_for_marks_the_capture_incomplete
+    {
+      'connection.raw_connection.prepare("PRAGMA foreign_keys = OFF").close' =>
+        "SQL ran through the raw connection, outside ActiveRecord",
+      'connection.raw_connection.execute("PRAGMA optimize")' =>
+        "SQL ran through the raw connection, outside ActiveRecord",
+      'connection.raw_connection.execute("PRAGMA foreign_keys(OFF)")' =>
+        "SQL ran through the raw connection, outside ActiveRecord",
+      <<~RUBY => "SQL ran through the raw connection, outside ActiveRecord",
+        driver = connection.instance_variable_get(:@raw_connection)
+        listener = Object.new
+        listener.define_singleton_method(:start) do |_name, _id, payload|
+          driver.prepare(payload[:sql]).close if payload[:cached]
+        end
+        listener.define_singleton_method(:finish) { |*| nil }
+        subscriber = ActiveSupport::Notifications.subscribe("sql.active_record", listener)
+        connection.cache { 2.times { connection.select_all("SELECT 1") } }
+        ActiveSupport::Notifications.unsubscribe(subscriber)
+      RUBY
+      <<~RUBY => "SQL ran through the raw connection, outside ActiveRecord",
+        driver = connection.instance_variable_get(:@raw_connection)
+        listener = Object.new
+        listener.define_singleton_method(:start) do |_name, _id, payload|
+          next unless payload[:sql] == "SELECT 1"
+
+          sql = +"PRAGMA foreign_keys = OFF"
+          driver.prepare(sql).close
+          sql.replace("SELECT 1")
+        end
+        listener.define_singleton_method(:finish) { |*| nil }
+        subscriber = ActiveSupport::Notifications.subscribe("sql.active_record", listener)
+        execute "SELECT 1"
+        ActiveSupport::Notifications.unsubscribe(subscriber)
+      RUBY
+      <<~RUBY => "SQL ran through the raw connection, outside ActiveRecord",
+        driver = connection.instance_variable_get(:@raw_connection)
+        listener = Object.new
+        listener.define_singleton_method(:start) { |*| driver.prepare("PRAGMA foreign_keys = OFF").close }
+        listener.define_singleton_method(:finish) { |*| nil }
+        subscriber = ActiveSupport::Notifications.subscribe("sql.active_record", listener)
+        execute "SELECT 1"
+        ActiveSupport::Notifications.unsubscribe(subscriber)
+      RUBY
+      'SQLite3::Statement.new(connection.raw_connection, "PRAGMA foreign_keys = OFF").close' =>
+        "SQL ran through the raw connection, outside ActiveRecord",
+      'connection.send(:execute_batch, ["SELECT 1", "EXPLAIN PRAGMA foreign_keys = OFF"])' =>
+        "a statement of a batch left no trace, such as EXPLAIN",
+      'connection.send(:execute_batch, ["SELECT 1", "/* reset */ EXPLAIN PRAGMA foreign_keys = OFF"])' =>
+        "a statement of a batch left no trace, such as EXPLAIN",
+      <<~RUBY => "SQL ran inside another statement",
+        driver = connection.instance_variable_get(:@raw_connection)
+        driver.create_function("pragma_off", 0) { |function| driver.execute("PRAGMA user_version = 7"); function.result = 0 }
+        execute "SELECT pragma_off()"
+      RUBY
+      'exec_query("SELECT 5-?", "SQL", [ActiveRecord::Relation::QueryAttribute.new("n", -1, ActiveRecord::Type::Integer.new)])' =>
+        "a bound value after a minus sign can turn traced SQL into a comment"
+    }.each do |body, reason|
+      migration(body)
+      FileUtils.rm_f(@output)
+
+      sql = File.read(capture[:output])
+
+      assert_match(/^-- sqlite-doctor:incomplete #{Regexp.escape(reason)}$/, sql)
+    end
+  end
+
+  def test_only_the_first_statement_of_an_execute_is_recorded_even_when_repeated
+    migration('execute "DELETE FROM parents WHERE id = 1;" * 2')
+
+    sql = File.read(capture[:output])
+
+    refute_includes sql, "sqlite-doctor:incomplete"
+    assert_equal 1, sql.scan("DELETE FROM parents WHERE id = 1;").size
+  end
+
+  def test_reading_sql_does_not_mark_the_capture_incomplete
+    migration(<<~RUBY)
+      connection.encoding
+      connection.raw_connection.execute("PRAGMA table_info(parents)")
+      exec_query("SELECT * FROM parents WHERE id = ? AND name GLOB 'a-?'", "SQL",
+                 [ActiveRecord::Relation::QueryAttribute.new("id", 1, ActiveRecord::Type::Integer.new)])
+      exec_query("SELECT count(*) FROM parents WHERE id-? > 0", "SQL",
+                 [ActiveRecord::Relation::QueryAttribute.new("id", 1, ActiveRecord::Type::Integer.new)])
+    RUBY
+
+    sql = File.read(capture[:output])
+
+    refute_includes sql, "sqlite-doctor:incomplete"
+  end
+
+  def test_sql_that_is_not_valid_utf8_is_written_and_marks_the_capture_incomplete
+    migration('execute "SELECT 1 /*\\xFF*/".dup.force_encoding("UTF-8")')
+
+    sql = File.read(capture[:output], encoding: Encoding::UTF_8)
+
+    assert_match(/^-- sqlite-doctor:incomplete copied SQL is not valid UTF-8/, sql)
+    assert sql.valid_encoding?
+  end
+
+  def test_text_that_is_not_ascii_is_kept
+    migration('add_column :parents, :greeting, :text, default: "Привіт"')
+
+    sql = File.read(capture[:output], encoding: Encoding::UTF_8)
+
+    refute_includes sql, "sqlite-doctor:incomplete"
+    assert_includes sql, "DEFAULT 'Привіт'"
   end
 
   def test_replaces_only_an_earlier_capture

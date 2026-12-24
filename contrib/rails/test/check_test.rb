@@ -77,6 +77,27 @@ class CheckTest < Minitest::Test
     refute_includes @io.string, "capture.sql"
   end
 
+  def test_a_rebuild_after_foreign_keys_were_not_turned_off_is_reported
+    File.write(File.join(@migrations, "20260101000001_manual_rebuild.rb"), <<~RUBY)
+      class ManualRebuild < ActiveRecord::Migration[7.1]
+        disable_ddl_transaction!
+
+        def up
+          execute "PRAGMA defer_foreign_keys = ON; PRAGMA foreign_keys = OFF;"
+          execute "BEGIN"
+          execute "CREATE TABLE new_parents (id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT NOT NULL)"
+          execute "INSERT INTO new_parents SELECT * FROM parents"
+          execute "DROP TABLE parents"
+          execute "ALTER TABLE new_parents RENAME TO parents"
+          execute "COMMIT"
+        end
+      end
+    RUBY
+
+    assert_equal 1, check
+    assert_match(%r{SQLD001: .*\n  --> db/migrate/20260101000001_manual_rebuild\.rb\n}, @io.string)
+  end
+
   def test_a_kept_capture_is_named_beside_each_finding
     migration(20260101000001, REBUILD)
     kept = File.join(@dir, "kept.sql")

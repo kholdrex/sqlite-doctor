@@ -189,13 +189,26 @@ migration whose SQL depends on the rows it finds, and an index, trigger or view 
 check without `BASE` on a copy of a database that has representative rows.
 
 The check points ActiveRecord at a `VACUUM INTO` copy of the database and runs your pending migrations there. The
-output holds the current schema, the `foreign_keys` setting and the SQL that ActiveRecord reported for that copy
-while the migrations ran. SQL that a migration sends to another database, or straight to the SQLite driver, is not
-in it. Failed statements are kept as comments, and the capture is marked incomplete (exit code `2`) when a migration
-raised, a statement failed, SQL ran on a second connection to the copy or on another database, the migrating
-connection reconnected or copied SQL has a line starting with `-- sqlite-doctor:`. Tables that still exist but have
-fewer rows at the end are listed in the header. The `sqlite3` gem must be the version your Rails needs (2.1 or newer
-for Rails 8); with another, the check exits with `2`.
+output holds the current schema, the `foreign_keys` setting and each statement SQLite ran for ActiveRecord on the
+migrating connection, as the `sqlite3` driver traces it, with bound values written in (text up to its first NUL
+character). That is what ran, not what ActiveRecord reported: for
+`execute "PRAGMA defer_foreign_keys = ON; PRAGMA foreign_keys = OFF;"` the driver runs only the first statement, and
+the capture holds only that one. SQL that a migration sends to another database or through a SQLite connection it
+opens itself is not in it. Failed statements are kept as comments, and the capture is marked incomplete (exit code
+`2`) when:
+
+- a migration raised, or a statement failed;
+- SQL ran on a second connection to the copy or on another database;
+- SQL ran through the raw connection outside ActiveRecord or inside another statement (such as from a SQL
+  function), except a `PRAGMA` that only reads, such as `encoding` or `table_info`;
+- a statement left no trace, such as `EXPLAIN`, or after a migration replaced the driver's trace;
+- SQLite ran a statement that is not in the SQL ActiveRecord reported;
+- a bound value follows a minus sign (`-?`), which the trace can't show faithfully;
+- the migrating connection reconnected;
+- copied SQL is not valid UTF-8 or has a line starting with `-- sqlite-doctor:`.
+
+Tables that still exist but have fewer rows at the end are listed in the header. The `sqlite3` gem must be the
+version your Rails needs (2.1 or newer for Rails 8); with another, the check exits with `2`.
 
 Before migrating, it refuses to start when:
 

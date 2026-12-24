@@ -37,6 +37,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The `sqlite_doctor` gem 0.4.3 records the statements SQLite ran for
+  ActiveRecord, from the `sqlite3` driver's trace, instead of the SQL
+  ActiveRecord reported. When one string held several statements, `execute`
+  ran only the first, but the capture showed all of them: a migration that
+  tried to turn foreign keys off with
+  `execute "PRAGMA defer_foreign_keys = ON; PRAGMA foreign_keys = OFF;"` and
+  then rebuilt a table passed the check while it deleted child rows. SQL sent
+  through the migrating connection's driver outside ActiveRecord, and a
+  statement that left no trace, now make the capture incomplete; SQL on a
+  SQLite connection the migration opens itself is still not seen.
 - The `sqlite_doctor` gem 0.4.2 names the capture file next to each finding
   only when `OUTPUT` keeps it, as `sqlite-doctor-drizzle` 0.1.1 does.
 - `sqlite-doctor-drizzle` 0.1.1 names the capture file next to each finding

@@ -1,7 +1,7 @@
 # Runs pending ActiveRecord migrations against a copy of a SQLite database and
 # writes one SQL file for `sqlite-doctor`: the baseline schema, the
-# connection's PRAGMA foreign_keys state, and the SQL ActiveRecord reported
-# while migrating, including transaction boundaries.
+# connection's PRAGMA foreign_keys state, and the statements SQLite ran while
+# migrating, including transaction boundaries.
 #
 # ActiveRecord::Base is pointed at the copy for the run and restored
 # afterwards. A migration or model that opens its own connection to the
@@ -51,12 +51,27 @@ module SqliteDoctor
   end
 end
 
+module SqliteDoctor
+  # Tells a capture about each statement prepared on the database it
+  # watches, including one made with SQLite3::Statement.new rather than
+  # through the database.
+  module ObserveStatements
+    def initialize(database, *arguments, **options, &block)
+      database.instance_variable_get(:@sqlite_doctor_observer)&.call(arguments.first)
+      super
+    end
+  end
+end
+
 module SqliteDoctor::Capture
   SIDE_FILES = ["", "-wal", "-shm", "-journal"].freeze
   CAPTURE_HEADER = "-- sqlite-doctor capture:".freeze
   # A line sqlite-doctor could read as a directive. Copied SQL is never
   # rewritten, because the same text can sit inside a quoted name.
   RESERVED_LINE = /^[ \t\f\r\u{feff}]*-- sqlite-doctor:/
+  # A line comment, or a block comment up to its end or the end of the text.
+  COMMENT = %r{--[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/|\z)}n
+  QUOTED_OR_COMMENT = /'(?:[^']|'')*'?|"(?:[^"]|"")*"?|`[^`]*`?|\[[^\]]*\]?|#{COMMENT}/n
 
   # A capture that cannot run safely or cannot see what it needs.
   class Refused < RuntimeError; end
@@ -106,7 +121,9 @@ module SqliteDoctor::Capture
           [path, watcher, watcher.get_first_value("PRAGMA data_version")]
         end
         run = run_migrations(migrations_paths, copy_pool, connection)
-        statements = run[:statements]
+        invalid_text = (schema + run[:statements].map(&:first)).any? { |sql| !sql.valid_encoding? }
+        schema = schema.map(&:scrub)
+        statements = run[:statements].map { |sql, status, label| [sql.scrub, status, label] }
         failures = run[:failures]
         error = run[:error]
         rows_after = row_counts(base_connection)
@@ -133,32 +150,50 @@ module SqliteDoctor::Capture
         incomplete << "#{failures.size} statement(s) failed; a failure can roll back earlier statements"
       end
       incomplete << "migration SQL ran on a second connection to the copy" if run[:other_connection]
+      incomplete.concat(run[:unaccounted])
       incomplete << "migration SQL ran on another database, which the capture does not record" if run[:other_database]
       if run[:reconnected]
         incomplete << "the migrating connection reconnected, which resets PRAGMA foreign_keys without a trace"
       end
-      copied = schema + statements.reject { |_, failed| failed }.map(&:first)
+      incomplete << "copied SQL is not valid UTF-8; invalid bytes are written as U+FFFD" if invalid_text
+      copied = schema + statements.select { |_, status| status == :ran }.map(&:first)
       if copied.any? { |sql| sql.match?(RESERVED_LINE) }
         incomplete << "copied SQL has a line that starts with `-- sqlite-doctor:`"
       end
       write_atomically(output, render(schema, foreign_keys, statements, failures, shrunk, error, incomplete, root))
-      { output: output, statements: statements.size - failures.size, failed: failures.size,
+      { output: output, statements: statements.count { |_, status| status == :ran }, failed: failures.size,
         pending: run[:pending]&.map { |name| relative_label(name, root) },
         shrunk_tables: shrunk, error: error, incomplete: incomplete }
     end
   end
 
-  # Records the SQL the migrating connection ran on the copy. SQL from
-  # another connection to the copy has its own transaction and PRAGMA state,
-  # so it is left out and the capture is marked incomplete.
+  # Records the statements SQLite ran for ActiveRecord on the migrating
+  # connection, from the driver's trace: each as SQLite started it, with
+  # bound values written in. The SQL in a notification is not the record: it
+  # can hold several statements of which `execute` runs only the first, and
+  # the string can change after it ran. A traced statement counts when it is
+  # the next statement of the notification's SQL, or the only one of SQL
+  # with bound values. SQLite also traces the foreign-key actions a statement
+  # fires, with the statement's text, and triggers and their steps as
+  # one-line comments; those are left out. Anything else makes the capture
+  # incomplete: SQL traced outside ActiveRecord, whose outcome is unknown, a
+  # statement ActiveRecord ran that left no trace (EXPLAIN, or a migration
+  # that replaced the trace), a traced statement that is not in the SQL
+  # ActiveRecord reported, and SQL from another connection to the copy, which
+  # has its own transaction and PRAGMA state.
   # Rails sets PRAGMA foreign_keys on the raw connection whenever it
-  # reconnects, outside the notifications, so a reconnect is recorded.
-  # SQL this thread sends to any other database is not recorded either, so
-  # it also makes the capture incomplete. Migration announcements are
-  # suppressed: they print SQL, which can hold data.
+  # reconnects, and the new connection is not traced, so a reconnect is
+  # recorded. SQL this thread sends to any other database is not recorded
+  # either, so it also makes the capture incomplete. Migration announcements
+  # are suppressed: they print SQL, which can hold data.
   def run_migrations(migrations_paths, copy_pool, migrating_connection)
     statements = []
     failures = []
+    unaccounted = []
+    # Statements traced while no ActiveRecord call ran, and those of each
+    # running call; ActiveRecord opens a lazy transaction inside a call.
+    outside_traced = []
+    calls = []
     other_connection = false
     other_database = false
     reconnected = false
@@ -172,27 +207,104 @@ module SqliteDoctor::Capture
     end
     migrating_connection.singleton_class.prepend(watch_reconnects)
     ActiveRecord::Migrator.prepend(SqliteDoctor::LabelMigrations) unless ActiveRecord::Migrator < SqliteDoctor::LabelMigrations
-    subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |*, payload|
-      next if payload[:cached]
+    # Not #raw_connection, which also turns lazy transactions off and so
+    # changes the SQL the migrations run.
+    driver = migrating_connection.instance_variable_get(:@raw_connection) || migrating_connection.raw_connection
+    # The driver passes the text as binary; SQLite's text is UTF-8.
+    driver.trace { |sql| (calls.last&.fetch(:traced) || outside_traced) << sql.to_s.dup.force_encoding(Encoding::UTF_8) }
+    trace_replaced = false
+    # SQLite prepares a statement before it traces it, and does not trace
+    # EXPLAIN, though preparing a PRAGMA can already change the connection.
+    # So the driver's own entry points tell SQL the trace cannot account for:
+    # SQL prepared outside any ActiveRecord call, or prepared while a call's
+    # statement is already running, such as by a function it calls.
+    observe = lambda do |sql|
+      # A PRAGMA that only reads changes nothing, such as the one behind
+      # the adapter's #encoding.
+      next if SqliteDoctor::Capture.pragma_query?(sql)
+
+      if calls.empty?
+        unaccounted << "SQL ran through the raw connection, outside ActiveRecord"
+      elsif calls.last[:traced].any?
+        unaccounted << "SQL ran inside another statement"
+      else
+        calls.last[:prepared] << sql.to_s.dup
+      end
+    end
+    SQLite3::Statement.prepend(SqliteDoctor::ObserveStatements) unless SQLite3::Statement < SqliteDoctor::ObserveStatements
+    driver.singleton_class.prepend(Module.new do
+      define_method(:trace) do |*arguments, &block|
+        trace_replaced = true
+        super(*arguments, &block)
+      end
+      # Runs a string through sqlite3_exec, without Statement objects.
+      define_method(:execute_batch2) do |*arguments, **options, &block|
+        observe.call(arguments.first)
+        calls.last[:batch] = true unless calls.empty?
+        super(*arguments, **options, &block)
+      end
+    end)
+    outside = lambda do
+      outside_traced.each do |sql|
+        next if SqliteDoctor::Capture.inner_trace?(sql) || SqliteDoctor::Capture.pragma_query?(sql)
+
+        unaccounted << "SQL ran through the raw connection, outside ActiveRecord"
+        statements << [sql, :outside, SqliteDoctor::LabelMigrations.current]
+      end
+      outside_traced.clear
+    end
+    listener = Object.new
+    listener.define_singleton_method(:start) do |_name, _id, payload|
+      return unless payload[:connection].equal?(migrating_connection)
+
+      outside.call if calls.empty?
+      calls.push({ traced: [], batch: false, prepared: [] })
+    end
+    listener.define_singleton_method(:finish) do |_name, _id, payload|
+      call = payload[:connection].equal?(migrating_connection) ? calls.pop : { traced: [], batch: false, prepared: [] }
+      # ActiveRecord prepares the SQL it reports, and nothing for a cached
+      # result; anything else prepared or run during the call, such as by
+      # another subscriber, ran outside it.
+      if payload[:cached] ? (call[:prepared].any? || call[:traced].any? { |sql| !SqliteDoctor::Capture.inner_trace?(sql) })
+                          : !call[:prepared].all? { |sql| SqliteDoctor::Capture.same_statement?(sql, payload[:sql].to_s) }
+        unaccounted << "SQL ran through the raw connection, outside ActiveRecord"
+      end
+      return if payload[:cached]
 
       # From any thread: a migration may hand work to a thread of its own.
       unless payload[:connection]&.pool.equal?(copy_pool)
         other_database = true
-        next
+        return
       end
 
       unless payload[:connection].equal?(migrating_connection)
         other_connection = true
-        next
+        return
       end
 
+      values = payload[:type_casted_binds]
+      values = values.call if values.respond_to?(:call)
+      ran = SqliteDoctor::Capture.statements_ran(payload[:sql].to_s, call[:traced], unaccounted,
+                                                 bound: !Array(payload[:binds]).empty?, batch: call[:batch],
+                                                 negative: values.nil? || Array(values).any? { |value| value.is_a?(Numeric) && value.negative? })
+      label = SqliteDoctor::LabelMigrations.current
       # A failed statement did not change the schema, so it must not count as
-      # restoring an object. Keep it visible as a comment.
-      failures << payload[:sql] if payload[:exception]
-      statements << [payload[:sql], !payload[:exception].nil?, SqliteDoctor::LabelMigrations.current]
+      # restoring an object. Keep it visible as a comment, with the SQL
+      # ActiveRecord reported if SQLite never started it.
+      if payload[:exception]
+        failures << payload[:sql]
+        ran = [payload[:sql].to_s.dup] if ran.empty?
+        ran.each { |sql| statements << [sql, :failed, label] }
+      elsif ran.empty?
+        unaccounted << "a statement ActiveRecord ran left no trace, such as EXPLAIN or after the trace was replaced"
+      else
+        ran.each { |sql| statements << [sql, :ran, label] }
+      end
     end
-    Thread.current.thread_variable_set(:sqlite_doctor_capturing, true)
     begin
+      driver.instance_variable_set(:@sqlite_doctor_observer, observe)
+      subscription = ActiveSupport::Notifications.subscribe("sql.active_record", listener)
+      Thread.current.thread_variable_set(:sqlite_doctor_capturing, true)
       context = ActiveRecord::MigrationContext.new(Array(migrations_paths))
       pending = context.open.pending_migrations.map(&:filename)
       ActiveRecord::Migration.suppress_messages { context.migrate }
@@ -201,10 +313,87 @@ module SqliteDoctor::Capture
       error = e
     ensure
       Thread.current.thread_variable_set(:sqlite_doctor_capturing, nil)
-      ActiveSupport::Notifications.unsubscribe(subscription)
+      ActiveSupport::Notifications.unsubscribe(subscription) if subscription
+      outside.call
+      driver.remove_instance_variable(:@sqlite_doctor_observer) if driver.instance_variable_defined?(:@sqlite_doctor_observer)
+      unaccounted << "the migration replaced the driver's trace" if trace_replaced
+      driver.trace unless trace_replaced || driver.closed?
     end
-    { statements: statements, failures: failures, error: error, other_connection: other_connection,
-      other_database: other_database, reconnected: reconnected, pending: pending }
+    { statements: statements, failures: failures, unaccounted: unaccounted.uniq, error: error,
+      other_connection: other_connection, other_database: other_database, reconnected: reconnected,
+      pending: pending }
+  end
+
+  # SQLite traces triggers, their steps and SQL a statement runs inside it
+  # as one-line comments. A traced statement after a line comment has a line
+  # break.
+  def inner_trace?(sql)
+    sql.start_with?("-- ") && !sql.include?("\n")
+  end
+
+  # PRAGMAs that only read, in the forms adapters use to inspect a schema:
+  # without an argument, or with the name of a table or index.
+  READ_ONLY_PRAGMAS = %w[
+    application_id collation_list compile_options data_version database_list defer_foreign_keys encoding
+    foreign_keys function_list journal_mode legacy_alter_table page_count page_size schema_version user_version
+  ].freeze
+  SCHEMA_PRAGMAS = %w[foreign_key_list index_info index_list index_xinfo table_info table_list table_xinfo].freeze
+
+  def pragma_query?(sql)
+    match = sql.to_s.b.match(/\A\s*PRAGMA\s+(?:"?\w+"?\.)?(\w+)\s*(\([^)]*\))?\s*;?\s*\z/in)
+    return false unless match
+
+    (match[2] ? SCHEMA_PRAGMAS : READ_ONLY_PRAGMAS + SCHEMA_PRAGMAS).include?(match[1].downcase)
+  end
+
+  def transaction_keyword(sql)
+    sql.b[/\A\s*(BEGIN|COMMIT|END|ROLLBACK)\b/in, 1]&.upcase
+  end
+
+  # sqlite3 1.x runs its own text for ActiveRecord 7.1's `begin
+  # transaction`: `begin deferred transaction`.
+  def same_statement?(sql, reported)
+    sql.b == reported.b || (!transaction_keyword(sql).nil? && transaction_keyword(sql) == transaction_keyword(reported))
+  end
+
+  # The traced statements that ran for one ActiveRecord call of sql.
+  # bound: the SQL has bound values, which the trace writes in. batch: the
+  # call ran every statement of the SQL; otherwise only the first ran, and a
+  # repeat of it is a foreign-key action.
+  def statements_ran(sql, traced, unaccounted, bound:, batch:, negative:)
+    text = sql.b
+    position = 0
+    expanded = false
+    ran = []
+    traced.each do |statement|
+      if inner_trace?(statement)
+        next
+      # Each statement of a string starts where the one before ended, or after
+      # the white space sqlite3_exec skips there.
+      elsif !expanded && (ran.empty? || batch) && (start = [position, position + text.byteslice(position..)[/\A[ \t\n\v\f\r]*/n].bytesize]
+                          .find { |at| text.byteslice(at, statement.bytesize) == statement.b })
+        ran << statement
+        position = start + statement.bytesize
+      elsif ran.empty? && transaction_keyword(statement) && same_statement?(statement, sql)
+        ran << statement
+        expanded = true
+      elsif ran.empty? && bound
+        ran << statement
+        expanded = true
+        # SQLite writes a negative bound number as it is, so `-?` reads as a
+        # line comment in the trace.
+        if negative && sql.b.gsub(QUOTED_OR_COMMENT, " ").match?(/-[?:@$]/n)
+          unaccounted << "a bound value after a minus sign can turn traced SQL into a comment"
+        end
+      elsif statement != ran.last
+        unaccounted << "SQLite ran a statement that is not in the SQL ActiveRecord reported"
+      end
+    end
+    # Statements of a batch after the last traced one ran without a trace.
+    if batch && !expanded && !text.byteslice(position..).match?(%r{\A(?:[ \t\n\v\f\r;]|#{COMMENT})*\z}n)
+      unaccounted << "a statement of a batch left no trace, such as EXPLAIN"
+    end
+    ran
   end
 
   # Switching ActiveRecord::Base to the copy and back reconnects, which
@@ -371,12 +560,16 @@ module SqliteDoctor::Capture
     lines << ""
     lines << "-- Executed statements"
     current = :none
-    statements.each do |sql, failed, label|
+    statements.each do |sql, status, label|
       if label != current
         lines << (label ? "-- sqlite-doctor:migration #{relative_label(label, root)}" : "-- sqlite-doctor:synthetic ActiveRecord migrator")
         current = label
       end
-      lines << (failed ? "-- failed: #{sql.gsub(/\s+/, ' ')}" : terminate(sql))
+      lines << case status
+               when :ran then terminate(sql)
+               when :failed then "-- failed: #{sql.gsub(/\s+/, ' ')}"
+               else "-- ran outside ActiveRecord: #{sql.gsub(/\s+/, ' ')}"
+               end
     end
     lines.join("\n") + "\n"
   end
