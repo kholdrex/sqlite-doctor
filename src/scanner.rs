@@ -496,6 +496,7 @@ pub fn scan_sql(sql: &str) -> ScanReport {
 
     report.attaches = attached;
     report.temp_names = temps.ever.iter().cloned().collect();
+    report.temp_names.sort_unstable();
     let mut candidates = Vec::<RebuildCandidate>::new();
     let mut temp_tables = TempTables::default();
     let mut attached = false;

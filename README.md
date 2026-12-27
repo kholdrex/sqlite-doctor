@@ -21,7 +21,7 @@ sqlite-doctor --version
 
 Release archives for Linux x86_64 and macOS arm64, with SHA-256 checksums, are on the
 [releases page](https://github.com/kholdrex/sqlite-doctor/releases), and `cargo binstall sqlite-doctor` installs
-one without compiling. In GitHub Actions on those runners, `kholdrex/sqlite-doctor@v0.4.0` installs the 0.4.0
+one without compiling. In GitHub Actions on those runners, `kholdrex/sqlite-doctor@v0.5.0` installs the 0.5.0
 binary after checking its SHA-256. Building from source needs Rust 1.88 or newer.
 
 `sqlite-doctor input.sql` scans one SQL input; pass `-` to read from stdin and add `--format json` for CI. Exit
@@ -122,7 +122,7 @@ same when a column is made `NOT NULL`. In both, the migration reports success.
 | `SQLD001` | A table is rebuilt while a table created earlier in the input, or given a column by `ALTER TABLE ... ADD COLUMN`, references it with `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`. Reported unless the input turns foreign keys off before the drop, or drops that child table first. |
 | `SQLD002` | `PRAGMA foreign_keys` is changed inside a transaction, where SQLite ignores the change. |
 | `SQLD003` | An index or trigger created on a table before the rebuild is not created again afterwards. |
-| `SQLD004` | The rebuilt table had a foreign key with `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`, and the table that replaces it declares the same foreign key, on the same columns and to the same table, with another action. Deleting a row of the referenced table then does something else to the rows that point at it: with `NO ACTION` or `RESTRICT` it can fail with a foreign key violation, at the end of the statement or, for a deferred constraint, at `COMMIT`. A replacement that leaves the foreign key out is not reported, since that is how one is dropped on purpose; an action changed on purpose is reported. From sqlite-doctor 0.5.0 (not released yet). |
+| `SQLD004` | The rebuilt table had a foreign key with `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`, and the table that replaces it declares the same foreign key, on the same columns and to the same table, with another action. Deleting a row of the referenced table then does something else to the rows that point at it: with `NO ACTION` it can fail with a foreign key violation, at the end of the statement or, for a deferred constraint, at `COMMIT`, and with `RESTRICT` it fails at once. A replacement that leaves the foreign key out is not reported, since that is how one is dropped on purpose; an action changed on purpose is reported. From sqlite-doctor 0.5.0. |
 
 To rebuild a table safely, follow SQLite's order:
 
@@ -143,7 +143,8 @@ are still reported.
 
 For `SQLD004`, declare the foreign key with its original `ON DELETE` action on the replacement table. If the
 new action is intended, check what deleting a row of the referenced table now does; the finding stays for that
-rebuild. Once a sqlite-doctor release with `SQLD004` is installed, add it to `FAIL_ON` or `--fail-on`. A rebuild where
+rebuild. Older binaries never report `SQLD004`, so including it in `FAIL_ON` or `--fail-on` has no effect on them;
+pin the Action or the installed binary to 0.5.0 or newer. A rebuild where
 `CREATE TABLE IF NOT EXISTS`, which may have done nothing, declares the original or the replacement is not checked
 for `SQLD004`, nor is a foreign key that references its own table, one whose parent is renamed between the drop
 and the step that puts the replacement in place, one whose parent columns are renamed, or one a `DROP COLUMN` may
@@ -183,7 +184,7 @@ It needs the `sqlite-doctor` binary, 0.3.0 or newer, on `PATH` or named by `SQLI
 to start, Rails ends the command before the check runs, with its own exit code. It prints each finding
 with the migration it came from. It exits `1` when something fails the check and `2` when the check is incomplete
 or fails; otherwise it returns, so Rake tasks that depend on it still run. By default every finding fails the
-check. From gem 0.5.0, `FAIL_ON=SQLD001,SQLD003,rows` fails it only on those codes and, for
+check. From gem 0.5.0, `FAIL_ON=SQLD001,SQLD003,SQLD004,rows` fails it only on those codes and, for
 `rows`, on a table that has fewer rows after migrating; that lets the `SQLD002` of the rebuilds Rails generates in
 its default migration transaction pass, and catches a migration that deleted rows for a reason no finding names.
 Row counts are compared by table name before and after all pending migrations: a table name absent after
@@ -200,11 +201,11 @@ instead, from the GitHub event:
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: kholdrex/sqlite-doctor@v0.4.0
+- uses: kholdrex/sqlite-doctor@v0.5.0
 - run: bin/rails sqlite_doctor:check
   env:
     BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-    FAIL_ON: SQLD001,SQLD003,rows
+    FAIL_ON: SQLD001,SQLD003,SQLD004,rows
 ```
 
 On a push that creates a branch, `before` is all zeros and the check fails with exit code `2`; run it on pull
@@ -279,7 +280,7 @@ It needs the `sqlite-doctor` binary, 0.3.0 or newer, on `PATH` or named by `SQLI
 0.45 with `better-sqlite3` in the project. Each finding names the migration file and line, for example
 `--> drizzle/0001_name_required.sql:8`. It exits `1` when something fails the check and `2` when the check is
 incomplete or fails. By default every finding fails it; from 0.2.0,
-`--fail-on SQLD001,SQLD003,rows` works as `FAIL_ON` does for Rails and lets the `SQLD002` that Drizzle's generated
+`--fail-on SQLD001,SQLD003,SQLD004,rows` works as `FAIL_ON` does for Rails and lets the `SQLD002` that Drizzle's generated
 rebuilds get pass. The database file is only read;
 `--output capture.sql` keeps the captured SQL.
 
@@ -292,8 +293,8 @@ branch that was merged late, would never run; from 0.2.0 the check reports it an
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: kholdrex/sqlite-doctor@v0.4.0
-- run: npx sqlite-doctor-drizzle --base "$BASE" --fail-on SQLD001,SQLD003,rows
+- uses: kholdrex/sqlite-doctor@v0.5.0
+- run: npx sqlite-doctor-drizzle --base "$BASE" --fail-on SQLD001,SQLD003,SQLD004,rows
   env:
     BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
 ```
@@ -310,7 +311,7 @@ migrations differently, so with `@libsql/client` in the project the check stops 
 Without an adapter, scan one input that matches what runs, for example in CI:
 
 ```yaml
-- uses: kholdrex/sqlite-doctor@v0.4.0
+- uses: kholdrex/sqlite-doctor@v0.5.0
 - run: sqlite-doctor --format json migration-check.sql
 ```
 

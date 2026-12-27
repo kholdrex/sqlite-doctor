@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+Adds `SQLD004`. The library API is unchanged from 0.4.0 apart from the new
+`HazardId::DeleteActionChangedByRebuild` variant; `HazardId` is
+`#[non_exhaustive]`, so matches on it already have a wildcard arm.
+
 ### Added
 
 - `SQLD004`: the table that replaces a rebuilt one declares one of its
@@ -275,7 +281,8 @@ builds used in the research paper; they are not releases.
 The "Known gaps" item under Limits in the README lists the inputs this
 version does not read correctly.
 
-[Unreleased]: https://github.com/kholdrex/sqlite-doctor/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/kholdrex/sqlite-doctor/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kholdrex/sqlite-doctor/compare/v0.2.0...v0.3.0
 [0.3.0-rc.1]: https://github.com/kholdrex/sqlite-doctor/compare/v0.2.0...v0.3.0-rc.1

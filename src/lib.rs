@@ -610,6 +610,7 @@ fn changed_delete_actions(report: &ScanReport) -> Vec<Finding> {
                             "CASCADE" => "deletes the rows that point at it",
                             "SET NULL" => "sets their reference to NULL, or fails if the column is NOT NULL",
                             "SET DEFAULT" => "resets their reference to its default",
+                            "RESTRICT" => "fails at once while rows point at it",
                             _ => "can fail with a foreign key violation while rows point at it, at the end of the statement or, for a deferred constraint, at COMMIT",
                         }
                     ),

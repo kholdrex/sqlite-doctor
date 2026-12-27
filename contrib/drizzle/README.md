@@ -12,8 +12,8 @@ npx sqlite-doctor-drizzle --base origin/main   # in CI: no database needed
 
 The `sqlite-doctor` binary (0.3.0 or newer) must be on `PATH` or named by `SQLITE_DOCTOR`. Exit codes: `0` nothing
 fails the check, `1` something does, `2` the check is incomplete or failed. By default every finding fails it; in
-CI, `--fail-on SQLD001,SQLD003,rows` (from 0.2.0) fails on rebuilds that can delete or change child rows or drop
-indexes and triggers, and on a table that has fewer rows after migrating, and lets the `SQLD002` that Drizzle's
+CI, `--fail-on SQLD001,SQLD003,SQLD004,rows` (from 0.2.0; `SQLD004` needs the sqlite-doctor 0.5.0 binary) fails on
+rebuilds that can delete or change child rows, drop indexes and triggers or change a foreign key's `ON DELETE` action, and on a table that has fewer rows after migrating, and lets the `SQLD002` that Drizzle's
 generated rebuilds get pass. Row counts are compared by table name, so a table name absent after migrating is
 ignored and a deletion that inserts make up for passes. With `--base`, a migration added since that revision whose journal `when` is not
 later than the newest one already run is skipped by the migrator, and from 0.2.0 the check reports it as incomplete. Run `npx sqlite-doctor-drizzle --help` for the options
